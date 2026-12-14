@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: a new sender is reported before negotiation
+// (onSenderCreated), a failed publish only once its sender is really detached (onSenderAbandoned), and
+// no backup codec under end-to-end encryption (isE2EEEnabled).
+
 package io.livekit.android.room.participant
 
 import android.Manifest
@@ -152,6 +156,10 @@ internal constructor(
     private val sourcePubLocks = Track.Source.entries.associateWith { Mutex() }
 
     internal val enabledPublishVideoCodecs = Collections.synchronizedList(mutableListOf<Codec>())
+
+    /** Whether the room encrypts media end to end. A backup codec is then refused: its sender gets no cryptor. */
+    @Volatile
+    internal var isE2EEEnabled = false
 
     private var defaultAudioTrack: LocalAudioTrack? = null
     private var defaultVideoTrack: LocalVideoTrack? = null
@@ -590,6 +598,11 @@ internal constructor(
                 options = options.copy(scalabilityMode = "L1T3")
             }
         }
+        if (isE2EEEnabled && options.backupCodec != null) {
+            // A backup codec gets its own sender, which no cryptor covers: its frames would leave in the clear.
+            LKLog.w { "end-to-end encryption is on: publishing without a backup codec" }
+            options = options.copy(backupCodec = null)
+        }
         val encodings = computeVideoEncodings(track.options.isScreencast, track.dimensions, options)
         val videoLayers =
             EncodingUtils.videoLayersFromEncodings(track.dimensions.width, track.dimensions.height, encodings, isSVC)
@@ -730,6 +743,8 @@ internal constructor(
             val createdTransceiver = withContext(NonCancellable) {
                 engine.createSenderTransceiver(track.rtcTrack, transInit).also {
                     senderTransceiver = it
+                    // Here, not after: a cancellation between the two would leave the sender without its cryptor.
+                    it?.transceiver?.let { created -> internalListener?.onSenderCreated(created.sender, cid, this@LocalParticipant) }
                 }
             }
             coroutineContext.ensureActive()
@@ -868,11 +883,18 @@ internal constructor(
                 // Negotiation can win the race against a failed or cancelled add track request.
                 // Without a publication there is no unpublish to stop the transceiver, so it
                 // would hold its sender and SDP m-section until the connection closes.
+                // No sender of this publish means no cryptor of its own: one prepared under the same client id belongs
+                // to another publish of the track, and stays.
                 senderTransceiver?.let { createdTransceiver ->
                     val canRestorePreviousTransceiver = engine.rollbackSenderTransceiver(
                         senderTransceiver = createdTransceiver,
                         stopTransceiver = track is LocalVideoTrack,
                     )
+                    // Only a sender that was really detached loses its cryptor. One kept (the rollback is refused
+                    // during a resume) keeps encrypting, and moves with the key index.
+                    if (canRestorePreviousTransceiver) {
+                        internalListener?.onSenderAbandoned(cid, this)
+                    }
                     val transceiver = createdTransceiver.transceiver
                     when (track) {
                         is LocalVideoTrack -> {
@@ -1420,6 +1442,11 @@ internal constructor(
             return
         }
 
+        if (isE2EEEnabled) {
+            // A backup codec gets its own sender, which no cryptor covers: its frames would leave in the clear.
+            LKLog.w { "end-to-end encryption is on: not publishing the backup codec $codec" }
+            return
+        }
         val result = computeTrackBackupOptionsAndEncodings(track, codec, options) ?: run {
             LKLog.i { "backup codec has been disabled, ignoring request to add additional codec for track" }
             return

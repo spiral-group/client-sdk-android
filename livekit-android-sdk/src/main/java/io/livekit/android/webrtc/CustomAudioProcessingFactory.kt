@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: one ExternalAudioProcessingFactory for the process, its bridges set once.
+
 package io.livekit.android.webrtc
 
 import io.livekit.android.audio.AudioProcessorInterface
@@ -36,18 +38,24 @@ internal class CustomAudioProcessingFactory() : AuthedAudioProcessingController 
         bypassRenderPreProcessing = audioProcessorOptions.renderPreBypass
     }
 
-    private val externalAudioProcessor = ExternalAudioProcessingFactory()
+    // One for the process, with its two bridges set once: its native side is WebRTC's one global external processor anyway,
+    // and every bridge set on it stayed referenced (a JNI global reference each, two per room). A room's processors go into
+    // the shared bridges instead.
+    private val externalAudioProcessor get() = Shared.externalAudioProcessor
+
+    /*
+     * WARNING (Spiral): the bridges are the process's, not this room's. A processor set here (noise suppression, say) serves
+     * every room from then on, and the last room to set one wins for all, a room that ended included. Harmless while Spiral
+     * sets none; whoever adds one gives it back when its room is released, and settles what two rooms at once (a held call)
+     * should hear.
+     */
 
     override var capturePostProcessor: AudioProcessorInterface? by flowDelegate(null) { value, _ ->
-        externalAudioProcessor.setCapturePostProcessing(
-            value.toAudioProcessing(),
-        )
+        Shared.captureBridge.audioProcessing = value
     }
 
     override var renderPreProcessor: AudioProcessorInterface? by flowDelegate(null) { value, _ ->
-        externalAudioProcessor.setRenderPreProcessing(
-            value.toAudioProcessing(),
-        )
+        Shared.renderBridge.audioProcessing = value
     }
 
     override var bypassCapturePostProcessing: Boolean by flowDelegate(false) { value, _ ->
@@ -88,7 +96,7 @@ internal class CustomAudioProcessingFactory() : AuthedAudioProcessingController 
     }
 
     private class AudioProcessingBridge(
-        var audioProcessing: AudioProcessorInterface? = null,
+        @Volatile var audioProcessing: AudioProcessorInterface? = null,
     ) : ExternalAudioProcessingFactory.AudioProcessing {
         override fun initialize(sampleRateHz: Int, numChannels: Int) {
             audioProcessing?.initializeAudioProcessing(sampleRateHz, numChannels)
@@ -103,7 +111,12 @@ internal class CustomAudioProcessingFactory() : AuthedAudioProcessingController 
         }
     }
 
-    private fun AudioProcessorInterface?.toAudioProcessing(): ExternalAudioProcessingFactory.AudioProcessing {
-        return AudioProcessingBridge(this)
+    private object Shared {
+        val captureBridge = AudioProcessingBridge()
+        val renderBridge = AudioProcessingBridge()
+        val externalAudioProcessor = ExternalAudioProcessingFactory().apply {
+            setCapturePostProcessing(captureBridge)
+            setRenderPreProcessing(renderBridge)
+        }
     }
 }

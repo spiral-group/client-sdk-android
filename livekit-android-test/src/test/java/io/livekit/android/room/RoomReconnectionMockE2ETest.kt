@@ -14,12 +14,15 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: softReconnectIsSeenAsResuming.
+
 package io.livekit.android.room
 
 import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.events.FlowCollector
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
@@ -29,6 +32,7 @@ import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toPBByteString
+import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -61,6 +65,37 @@ class RoomReconnectionMockE2ETest : MockE2ETest() {
         } else {
             simulateMessageFromServer(TestData.RECONNECT)
         }
+    }
+
+    @Test
+    fun softReconnectIsSeenAsResuming() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun aSoftAttemptThatEscalatesIsNoLongerResuming() = runTest {
+        // DEFAULT: the first attempt is a resume, the next a full reconnect
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        wsFactory.listener.onFailure(wsFactory.ws, Exception("resume failed"), null)
+        testScheduler.advanceTimeBy(5000)
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.RECONNECTING, room.state)
     }
 
     @Test

@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: the server's data channels kept in ServerDataChannels, freed when the connection
+// closes, a late one at once.
+
 package io.livekit.android.room
 
 import android.os.SystemClock
@@ -218,10 +221,9 @@ internal constructor(
 
     internal var transport: Transport? = null
     private var reliableDataChannel: DataChannel? = null
-    private var reliableDataChannelSub: DataChannel? = null
     private var lossyDataChannel: DataChannel? = null
-    private var lossyDataChannelSub: DataChannel? = null
-    private var dataTrackDataChannelSub: DataChannel? = null
+    /** The server's data channels in subscriber-primary mode, freed when the connection closes. */
+    private val serverDataChannels = ServerDataChannels()
     private val dataTrackPublisherChannel = DataTrackPublisherChannel(rtcThreadToken)
     private var reliableDataChannelManager: DataChannelManager? = null
     private var reliableBufferedAmountJob: Job? = null
@@ -429,14 +431,12 @@ internal constructor(
 
                 if (this@RTCEngine.isSubscriberPrimary) {
                     // in subscriber primary mode, server side opens sub data channels.
+                    serverDataChannels.open()
                     subscriberObserver.dataChannelListener = onDataChannel@{ dataChannel: DataChannel ->
-                        when (dataChannel.label()) {
-                            RELIABLE_DATA_CHANNEL_LABEL -> reliableDataChannelSub = dataChannel
-                            LOSSY_DATA_CHANNEL_LABEL -> lossyDataChannelSub = dataChannel
-                            DATA_TRACK_DATA_CHANNEL_LABEL -> dataTrackDataChannelSub = dataChannel
-                            else -> return@onDataChannel
-                        }
-                        dataChannel.registerObserver(DataChannelObserver(dataChannel))
+                        val label = dataChannel.label()
+                        if (label !in SERVER_DATA_CHANNEL_LABELS) return@onDataChannel
+                        // Registered, then kept until the connection closes; one after that is freed at once
+                        serverDataChannels.keep(label, dataChannel) { it.registerObserver(DataChannelObserver(it)) }
                     }
 
                     subscriberObserver.connectionChangeListener = connectionStateListener
@@ -598,16 +598,17 @@ internal constructor(
                 configurationLock.withLock {
                     publisherObserver?.connectionChangeListener = null
                     subscriberObserver.connectionChangeListener = null
+                    // The server's data channels, registered bare when they open: unregistered and freed, or each
+                    // observer's JNI global reference and the channel outlive the connection, three per call
+                    subscriberObserver.dataChannelListener = null
+                    serverDataChannels.closeAll()
                     transport?.close()
                     transport = null
                     closeEarlyPublisher()
                     reliableDataChannelSubManager?.dispose()
                     reliableDataChannelSubManager = null
-                    reliableDataChannelSub = null
                     lossyDataChannelSubManager?.dispose()
                     lossyDataChannelSubManager = null
-                    lossyDataChannelSub = null
-                    dataTrackDataChannelSub = null
                     isSubscriberPrimary = false
                 }
             }
@@ -1299,6 +1300,9 @@ internal constructor(
          */
         @VisibleForTesting
         const val DATA_TRACK_DATA_CHANNEL_LABEL = "_data_track"
+
+        /** The labels of the data channels the server opens in subscriber-primary mode (Spiral: [ServerDataChannels]). */
+        private val SERVER_DATA_CHANNEL_LABELS = setOf(RELIABLE_DATA_CHANNEL_LABEL, LOSSY_DATA_CHANNEL_LABEL, DATA_TRACK_DATA_CHANNEL_LABEL)
 
         internal const val TARGET_DATA_PACKET_SIZE = 15 * 1024 // 15 KB
 

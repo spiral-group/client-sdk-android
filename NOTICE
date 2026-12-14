@@ -120,3 +120,39 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+###################################################################################
+
+Spiral's fork of client-sdk-android
+Copyright 2026 the Spiral authors.
+
+"The Spiral authors" is Andrii Panasiuk, the individual developer who
+publishes Spiral and holds the copyright in Spiral's changes. Spiral is the
+product's name, not a company. Source requests: support@spiral.md
+
+The Spiral authors modified this software in 2026: E2EEManager gains
+setSenderKeyIndex, attaches a sender's cryptor before anything is
+negotiated for it, keeps an unpublished sender encrypting, lets every
+cryptor go when the room is cleaned up, and sets each cryptor's observer
+through FrameCryptorObservers, which releases the native observer
+WebRTC's setObserver leaves behind (consumer-rules.pro keeps the fields
+it reads); LocalParticipant refuses a backup codec under end-to-end
+encryption; Room gains isResuming and posts E2EE states in order;
+RTCEngine keeps the data channels the server opens in
+ServerDataChannels, which frees them when the connection closes;
+CustomAudioProcessingFactory makes one audio processing factory and its
+bridges for the process
+(livekit-android-sdk/src/main/java/io/livekit/android/e2ee/E2EEManager.kt,
+e2ee/FrameCryptorObservers.kt, room/Room.kt, room/RTCEngine.kt,
+room/ServerDataChannels.kt, room/participant/LocalParticipant.kt,
+room/participant/Participant.kt, webrtc/CustomAudioProcessingFactory.kt,
+livekit-android-sdk/consumer-rules.pro), with their tests
+(livekit-android-test/src/test/java/io/livekit/android/e2ee/E2EEManagerSenderIndexMockE2ETest.kt,
+e2ee/E2EESenderCryptorMockE2ETest.kt, e2ee/FrameCryptorObserversTest.kt,
+room/RoomReconnectionMockE2ETest.kt, room/ServerDataChannelsTest.kt, and
+livekit-android-test/src/main/java/io/livekit/android/test/mock/MockPeerConnection.kt).
+Tools/Release/build-dist.sh builds the release's files, and
+gradle.properties names the release's version. Each changed file says so
+below its header or beside its change. Their changes are licensed under
+the Apache License, Version 2.0, too, and sit on top of the upstream tag
+v2.31.0, so `git diff v2.31.0` lists them.

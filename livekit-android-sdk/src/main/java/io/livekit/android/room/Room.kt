@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: isResuming, E2EE states posted in order, the
+// prepared sender cryptors (onSenderCreated, onSenderAbandoned), the cryptors let go on cleanup, and no
+// backup codec under end-to-end encryption (LocalParticipant.isE2EEEnabled).
+
 @file:Suppress("unused")
 
 package io.livekit.android.room
@@ -115,6 +119,7 @@ import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.RTCStatsCollectorCallback
 import livekit.org.webrtc.RendererCommon
 import livekit.org.webrtc.RtpReceiver
+import livekit.org.webrtc.RtpSender
 import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
 import java.net.URI
@@ -273,6 +278,15 @@ constructor(
             }
         }
     }
+        private set
+
+    /**
+     * True while the engine resumes a dropped connection without rebuilding it. [state] stays
+     * [State.CONNECTED] meanwhile, and no [RoomEvent.Reconnecting] is sent.
+     */
+    @FlowObservable
+    @get:FlowObservable
+    var isResuming: Boolean by flowDelegate(false)
         private set
 
     @FlowObservable
@@ -524,12 +538,15 @@ constructor(
             if (roomOptions.e2eeOptions != null) {
                 e2eeManager = e2EEManagerFactory.create(roomOptions.e2eeOptions.keyProvider).apply {
                     setup(this@Room) { event ->
-                        coroutineScope.launch {
-                            emitWhenConnected(event)
+                        // In the order the cryptors report, and during a reconnect too: a state that
+                        // is lost or overtaken is never reported again.
+                        if (state != State.DISCONNECTED) {
+                            eventBus.tryPostEvent(event)
                         }
                     }
                 }
                 engine.e2EEManager = e2eeManager
+                localParticipant.isE2EEEnabled = true
             }
         }
 
@@ -1105,6 +1122,7 @@ constructor(
                 networkCallbackManager.unregisterCallback()
                 hasLostConnectivity = false
 
+                isResuming = false
                 state = State.DISCONNECTED
                 cleanupRoom()
                 engine.close()
@@ -1122,8 +1140,10 @@ constructor(
      * Removes all participants and tracks from the room.
      */
     private fun cleanupRoom() {
+        // Disposes every cryptor too (E2EEManager.cleanup): nothing unpublishes the tracks after this.
         e2eeManager?.dispose()
         e2eeManager = null
+        localParticipant.isE2EEEnabled = false
         localParticipant.cleanup()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { sid -> handleParticipantDisconnect(sid) }
@@ -1290,8 +1310,23 @@ constructor(
      * @suppress
      */
     override fun onEngineReconnecting() {
+        isResuming = false
         state = State.RECONNECTING
         eventBus.postEvent(RoomEvent.Reconnecting(this), coroutineScope)
+    }
+
+    /**
+     * @suppress
+     */
+    override fun onEngineResuming() {
+        isResuming = true
+    }
+
+    /**
+     * @suppress
+     */
+    override fun onEngineResumed() {
+        isResuming = false
     }
 
     /**
@@ -1636,6 +1671,18 @@ constructor(
      * @suppress
      */
     override fun onMetadataChanged(participant: Participant, prevMetadata: String?) {
+    }
+
+    /** @suppress */
+    override fun onSenderCreated(sender: RtpSender, cid: String, participant: LocalParticipant) {
+        val identity = participant.identity ?: return
+        e2eeManager?.prepareSender(sender, identity, cid)
+    }
+
+    /** @suppress */
+    override fun onSenderAbandoned(cid: String, participant: LocalParticipant) {
+        val identity = participant.identity ?: return
+        e2eeManager?.abandonSender(identity, cid)
     }
 
     /** @suppress */

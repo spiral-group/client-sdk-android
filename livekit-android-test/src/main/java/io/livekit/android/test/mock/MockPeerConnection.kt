@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: onAddTransceiver, for tests that act as a sender is created.
+
 package io.livekit.android.test.mock
 
 import livekit.org.webrtc.DataChannel
@@ -199,12 +201,16 @@ class MockPeerConnection(
         return transceiver
     }
 
+    /** Called as a transceiver for a track is added, to act at that exact moment (a cancellation, say). */
+    var onAddTransceiver: (() -> Unit)? = null
+
     override fun addTransceiver(
         track: MediaStreamTrack,
         init: RtpTransceiver.RtpTransceiverInit?,
     ): RtpTransceiver {
         val transceiver = MockRtpTransceiver.create(track, init ?: RtpTransceiver.RtpTransceiverInit())
         transceivers.add(transceiver)
+        onAddTransceiver?.invoke()
         return transceiver
     }
 

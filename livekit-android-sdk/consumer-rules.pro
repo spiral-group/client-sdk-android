@@ -58,3 +58,10 @@
 -keep class com.sun.jna.* { *; }
 -keep class * extends com.sun.jna.* { *; }
 -keepclassmembers class * extends com.sun.jna.* { public *; }
+
+# Spiral: FrameCryptorObservers keeps the observer pointer WebRTC's setObserver drops (io.livekit.android.e2ee).
+-keepclassmembers class livekit.org.webrtc.FrameCryptor {
+    long nativeFrameCryptor;
+    long observerPtr;
+    private static native long nativeSetObserver(long, livekit.org.webrtc.FrameCryptor$Observer);
+}
