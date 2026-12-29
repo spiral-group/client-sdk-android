@@ -1,3 +1,15 @@
+<!-- Modified by the Spiral authors, 2026: what this fork is and where to ask. -->
+
+# Spiral's fork
+
+This is LiveKit's Android SDK as [Spiral for Android](https://github.com/spiral-group/android) uses it: a fork of [livekit/client-sdk-android](https://github.com/livekit/client-sdk-android) under the same licence, Apache-2.0. Each branch `spiral/<version>` sits on LiveKit's release of that number.
+
+The changes are for end-to-end encrypted calls, reconnecting, and freeing memory after a call. The library the app downloads is in this repository's releases, not on Maven Central.
+
+NOTICE lists what was changed. Questions, source requests and security reports: support@spiral.md. Please don't take problems of this fork to LiveKit.
+
+The upstream text follows.
+
 <!--BEGIN_BANNER_IMAGE-->
 
 <picture>

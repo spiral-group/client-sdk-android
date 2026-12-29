@@ -14,12 +14,17 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: the tests of Room.isResuming.
+
 package io.livekit.android.room
 
+import io.livekit.android.room.network.ReconnectContext
+import io.livekit.android.room.network.ReconnectPolicy
 import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.test.MockE2ETest
+import io.livekit.android.test.events.FlowCollector
 import io.livekit.android.test.mock.MockDataChannel
 import io.livekit.android.test.mock.MockMediaStream
 import io.livekit.android.test.mock.MockRtpReceiver
@@ -29,6 +34,7 @@ import io.livekit.android.test.mock.TestData
 import io.livekit.android.test.mock.createMediaStreamId
 import io.livekit.android.test.mock.room.track.createMockLocalAudioTrack
 import io.livekit.android.test.util.toPBByteString
+import io.livekit.android.util.flow
 import io.livekit.android.util.toOkioByteString
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -39,6 +45,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.ParameterizedRobolectricTestRunner
+import org.robolectric.shadows.ShadowSystemClock
+import java.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * For tests that only target one reconnection type.
@@ -48,6 +57,156 @@ import org.robolectric.ParameterizedRobolectricTestRunner
 @ExperimentalCoroutinesApi
 @RunWith(ParameterizedRobolectricTestRunner::class)
 class RoomReconnectionMockE2ETest(singlePeerConnection: Boolean) : MockE2ETest(singlePeerConnection) {
+
+    @Test
+    fun softReconnectIsSeenAsResuming() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun aMediaConnectionBetweenTwoResumesIsNotYetTheEnd() = runTest {
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        // The signal is lost again, and the media connects for a moment
+        wsFactory.listener.onClosed(wsFactory.ws, 1001, "severed")
+        connectPeerConnection()
+        assertEquals(Room.State.CONNECTED, room.state)
+        testScheduler.advanceTimeBy(2000)
+        assertTrue("the second attempt resumes too", isResumeRequest())
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun aMediaConnectionBetweenTwoFullReconnectsIsNotYetTheEnd() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_FULL_RECONNECT)
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        reconnectWebsocket()
+        wsFactory.listener.onClosed(wsFactory.ws, 1001, "severed")
+        if (singlePeerConnection) {
+            getPublisherPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+        } else {
+            getSubscriberPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CONNECTED)
+        }
+        testScheduler.advanceTimeBy(2000)
+        // The room says connected all through the second attempt
+        assertEquals(Room.State.CONNECTED, room.state)
+        assertEquals(true, room.isResuming)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun aResumeThatEscalatesIsStillTheSameLoss() = runTest {
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        // Past the window in which the engine tries to resume again: the next attempt is a full reconnect
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(11))
+        wsFactory.listener.onFailure(wsFactory.ws, Exception("resume failed"), null)
+        testScheduler.advanceTimeBy(5000)
+        assertEquals(Room.State.RECONNECTING, room.state)
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun aResumeWhoseMediaFailedOnTheWayEnds() = runTest {
+        room.setReconnectionType(ReconnectType.FORCE_SOFT_RECONNECT)
+        connect()
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        assertEquals(true, room.isResuming)
+
+        // The media tries again, fails again and only then connects: the engine calls that connected, not resumed
+        getSubscriberPeerConnection().moveToIceConnectionState(PeerConnection.IceConnectionState.CHECKING)
+        disconnectPeerConnection()
+        reconnectWebsocket()
+        connectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(false, room.isResuming)
+        assertEquals(Room.State.CONNECTED, room.state)
+    }
+
+    @Test
+    fun givingUpEndsTheResume() = runTest {
+        room.reconnectPolicy = object : ReconnectPolicy {
+            override fun getNextRetryDelay(context: ReconnectContext) = if (context.retryCount == 0) 0.seconds else null
+        }
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        wsFactory.listener.onFailure(wsFactory.ws, Exception("resume failed"), null)
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
+
+    @Test
+    fun aHangUpMeanwhileEndsTheResume() = runTest {
+        connect()
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+        disconnectPeerConnection()
+        testScheduler.advanceTimeBy(1000)
+        room.disconnect()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+    }
+
+    // The hang-up ran first and the reconnect, on its own thread, says it began a moment later: its end takes that back.
+    @Test
+    fun aReconnectReportedAfterTheHangUpDoesNotStayResuming() = runTest {
+        connect()
+        val engine = component.rtcEngine()
+        val listener = engine.listener!!
+        engine.listener = object : RTCEngine.Listener by listener {
+            override fun onRecovering(isRecovering: Boolean) {
+                if (isRecovering) room.disconnect()
+                listener.onRecovering(isRecovering)
+            }
+        }
+        val seen = FlowCollector(room::isResuming.flow, coroutineRule.scope)
+        disconnectPeerConnection()
+        advanceUntilIdle()
+
+        assertEquals(listOf(false, true, false), seen.stopCollecting())
+        assertEquals(Room.State.DISCONNECTED, room.state)
+    }
 
     @Test
     fun softReconnectSendsSyncState() = runTest {

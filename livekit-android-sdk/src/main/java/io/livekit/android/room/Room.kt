@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: isResuming, E2EE states posted in order, the
+// prepared sender cryptors (onSenderCreated, onSenderAbandoned), the cryptors let go on cleanup, and no
+// backup codec under end-to-end encryption (LocalParticipant.isE2EEEnabled).
+
 @file:Suppress("unused")
 
 package io.livekit.android.room
@@ -123,6 +127,7 @@ import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.RTCStatsCollectorCallback
 import livekit.org.webrtc.RendererCommon
 import livekit.org.webrtc.RtpReceiver
+import livekit.org.webrtc.RtpSender
 import livekit.org.webrtc.SurfaceViewRenderer
 import livekit.org.webrtc.audio.AudioDeviceModule
 import java.net.URI
@@ -283,6 +288,16 @@ constructor(
             }
         }
     }
+        private set
+
+    /**
+     * True while the engine brings a dropped connection back, by resuming it or by rebuilding it, from its first attempt
+     * until media and signal are both back, or it gave up, or the room disconnected. One loss is true once: [state] says
+     * [State.CONNECTED] all through a resume, and between two attempts whenever the media alone connected.
+     */
+    @FlowObservable
+    @get:FlowObservable
+    var isResuming: Boolean by flowDelegate(false)
         private set
 
     @FlowObservable
@@ -535,12 +550,15 @@ constructor(
                 e2eeManager = e2EEManagerFactory.create(roomOptions.e2eeOptions.keyProvider).apply {
                     frameTransformerFactory = frameTransformerInstaller.factory
                     setup(this@Room) { event ->
-                        coroutineScope.launch {
-                            emitWhenConnected(event)
+                        // In the order the cryptors report, and during a reconnect too: a state that
+                        // is lost or overtaken is never reported again.
+                        if (state != State.DISCONNECTED) {
+                            eventBus.tryPostEvent(event)
                         }
                     }
                 }
                 engine.e2EEManager = e2eeManager
+                localParticipant.isE2EEEnabled = true
             }
         }
 
@@ -1116,6 +1134,7 @@ constructor(
                 networkCallbackManager.unregisterCallback()
                 hasLostConnectivity = false
 
+                isResuming = false
                 state = State.DISCONNECTED
                 cleanupRoom()
                 engine.close()
@@ -1133,8 +1152,10 @@ constructor(
      * Removes all participants and tracks from the room.
      */
     private fun cleanupRoom() {
+        // Disposes every cryptor too (E2EEManager.cleanup): nothing unpublishes the tracks after this.
         e2eeManager?.dispose()
         e2eeManager = null
+        localParticipant.isE2EEEnabled = false
         localParticipant.cleanup()
         remoteParticipants.keys.toMutableSet() // copy keys to avoid concurrent modifications.
             .forEach { sid -> handleParticipantDisconnect(sid) }
@@ -1304,6 +1325,13 @@ constructor(
     override fun onEngineReconnecting() {
         state = State.RECONNECTING
         eventBus.postEvent(RoomEvent.Reconnecting(this), coroutineScope)
+    }
+
+    /**
+     * @suppress
+     */
+    override fun onRecovering(isRecovering: Boolean) {
+        isResuming = isRecovering
     }
 
     /**
@@ -1633,6 +1661,18 @@ constructor(
     }
 
     /** @suppress */
+    override fun onSenderCreated(sender: RtpSender, cid: String, participant: LocalParticipant) {
+        val identity = participant.identity ?: return
+        e2eeManager?.prepareSender(sender, identity, cid)
+    }
+
+    /** @suppress */
+    override fun onSenderAbandoned(cid: String, participant: LocalParticipant) {
+        val identity = participant.identity ?: return
+        e2eeManager?.abandonSender(identity, cid)
+    }
+
+    /** @suppress */
     override fun onTrackMuted(publication: TrackPublication, participant: Participant) {
         eventBus.postEvent(RoomEvent.TrackMuted(this, publication, participant), coroutineScope)
     }
@@ -1655,8 +1695,12 @@ constructor(
     override fun onTrackPublished(publication: LocalTrackPublication, participant: LocalParticipant) {
         val track = publication.track
         if (track != null) {
-            val frameCryptor = e2eeManager?.addPublishedTrack(track, publication, participant, this)
-            installSendTransformers(track, frameCryptor)
+            val manager = e2eeManager
+            val frameCryptor = manager?.addPublishedTrack(track, publication, participant, this)
+            // Spiral: encrypted and no cryptor means the room was cleaned up meanwhile: nothing to install.
+            if (manager == null || frameCryptor != null) {
+                installSendTransformers(track, frameCryptor)
+            }
         }
         eventBus.postEvent(RoomEvent.TrackPublished(this, publication, participant), coroutineScope)
     }
@@ -1693,14 +1737,19 @@ constructor(
             is LocalAudioTrack -> track.sender
             else -> null
         } ?: return
+        // Spiral: a prepared cryptor is on its sender since the sender was made. Installed again on its own it would only
+        // rebuild the running send stream, so it is installed again only as part of a chain.
+        val isInstalled = frameCryptor != null && e2eeManager?.isPrepared(frameCryptor) == true
         executeBlockingOnRTCThread(track.rtcThreadToken) {
             // Installs under the track's lock so an unpublish can't dispose the transformer in the
             // meantime. The chain is kept after that lock is released: the manager's lock is taken
             // before a track's, never after. setChain disposes the chain if the track was removed.
             val chain = if (track is LocalVideoTrack) {
-                track.withFrameMetadataTransformer { frameTransformerInstaller.installSend(sender, frameCryptor, it) }
+                track.withFrameMetadataTransformer {
+                    if (isInstalled && it == null) null else frameTransformerInstaller.installSend(sender, frameCryptor, it)
+                }
             } else {
-                frameTransformerInstaller.installSend(sender, frameCryptor, null)
+                if (isInstalled) null else frameTransformerInstaller.installSend(sender, frameCryptor, null)
             }
             frameMetadataManager.setChain(track, chain)
         }

@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: the cryptor installed as the sender is made, before the chain.
+
 package io.livekit.android.room.framemetadata
 
 import android.Manifest
@@ -72,6 +74,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito
 import org.mockito.Mockito.mock
+import org.mockito.kotlin.argumentCaptor
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import java.util.concurrent.AbstractExecutorService
@@ -254,7 +257,10 @@ class FrameMetadataMockE2ETest : MockE2ETest() {
         val created = factory.chains.single()
         assertSame(factory.senderCryptors.single(), created.first)
         assertSame(sendTransformers().single(), created.second)
-        verifySingleInstall(track.sender!!, created.chain)
+        // Spiral: the cryptor alone as the sender is made, so that nothing leaves in the clear, then the chain with it
+        val installed = argumentCaptor<FrameTransformer>()
+        Mockito.verify(track.sender!!, Mockito.times(2)).setFrameTransformer(installed.capture())
+        assertEquals(listOf(factory.senderCryptors.single(), created.chain), installed.allValues)
     }
 
     @Test

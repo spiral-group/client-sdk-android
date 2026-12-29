@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Modified by the Spiral authors, 2026: ParticipantListener gains onSenderCreated and
+// onSenderAbandoned.
+
 package io.livekit.android.room.participant
 
 import androidx.annotation.VisibleForTesting
@@ -50,6 +53,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.Serializable
 import livekit.LivekitModels
+import livekit.org.webrtc.RtpSender
 import java.util.Date
 import javax.inject.Named
 
@@ -635,6 +639,16 @@ interface ParticipantListener {
      * When a new track is published by the local participant.
      */
     fun onTrackPublished(publication: LocalTrackPublication, participant: LocalParticipant) {}
+
+    /**
+     * A sender was created for a track that isn't published yet, and nothing was negotiated for it.
+     */
+    fun onSenderCreated(sender: RtpSender, cid: String, participant: LocalParticipant) {}
+
+    /**
+     * The publish of the track [cid] failed.
+     */
+    fun onSenderAbandoned(cid: String, participant: LocalParticipant) {}
 
     /**
      * A [LocalParticipant] has unpublished a track
